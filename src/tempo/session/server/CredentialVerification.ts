@@ -16,6 +16,7 @@ import {
   ChannelNotFoundError,
   DeltaTooSmallError,
   InsufficientBalanceError,
+  InternalPaymentError,
   InvalidSignatureError,
   VerificationFailedError,
 } from '../../../Errors.js'
@@ -204,7 +205,16 @@ export async function assertCredentialSourceIsPayer(
     const signer =
       signature?.type === 'configurable'
         ? null
-        : SponsorshipLimit.verifiedPayer(serializedTransaction)
+        : SponsorshipLimit.verifiedPayer(serializedTransaction, {
+            // A key that a TIP-1166 configurable account authorizes proves the payer only against
+            // the payer's on-chain config commitment.
+            configCommitment:
+              signature?.type === 'keychain' &&
+              keyAuthorization?.signature?.type === 'configurable' &&
+              isAddressEqual(signature.userAddress, payer)
+                ? await readConfigCommitment(client, payer)
+                : undefined,
+          })
     if (signature?.type === 'configurable')
       valid = await verifyConfigurableTransactionPayer(serializedTransaction, payer, client)
     else if (signer && signature?.type !== 'keychain') valid = isAddressEqual(signer, payer)
@@ -226,7 +236,9 @@ export async function assertCredentialSourceIsPayer(
         valid = !metadata.isRevoked && metadata.expiry > BigInt(Math.floor(Date.now() / 1_000))
       }
     }
-  } catch {
+  } catch (error) {
+    // A config commitment read failed: retryable, never authenticated.
+    if (error instanceof InternalPaymentError) throw error
     // Unavailable authorization state cannot authenticate a claimed identity.
   }
   if (!valid)
@@ -253,12 +265,24 @@ async function verifyConfigurableTransactionPayer(
   const { signature } = fields
   if (signature?.type !== 'configurable') return false
   if (!isAddressEqual(signature.account, payer)) return false
-  const commitment = await Actions.accounts.getConfigCommitment(client, { account: payer })
+  const commitment = await readConfigCommitment(client, payer)
   return ConfigurableAccount.verify(signature, {
     account: payer,
     commitment,
     payload: TxEnvelopeTempo.getSignPayload(TxEnvelopeTempo.from(fields)),
   })
+}
+
+/**
+ * Reads `account`'s TIP-1107 config commitment. A failed read proves nothing either way, so it
+ * throws a retryable error rather than rejecting or accepting the signature.
+ */
+async function readConfigCommitment(client: Chain.TransactionClient, account: Address) {
+  try {
+    return await Actions.accounts.getConfigCommitment(client, { account })
+  } catch (cause) {
+    throw new InternalPaymentError({ cause, retryAfter: 1 })
+  }
 }
 
 function readCredentialSourceAddress(source: string | undefined, chainId: number): Address {

@@ -1,9 +1,9 @@
 import { Secp256k1 } from 'ox'
-import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import { AccountConfig, KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import type { Address, Hex } from 'viem'
-import { createClient, custom, encodeFunctionResult } from 'viem'
+import { createClient, custom, encodeAbiParameters, encodeFunctionResult } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { Abis } from 'viem/tempo'
+import { Abis, Account as TempoAccount } from 'viem/tempo'
 import { afterEach, describe, expect, test, vi } from 'vp/test'
 
 import * as Challenge from '../../../Challenge.js'
@@ -504,5 +504,256 @@ describe('open source transaction authentication', () => {
         'credential source is not authenticated by transaction signature',
       )
     if (kind === 'active key') expect(rpc).toHaveBeenCalledOnce()
+  })
+})
+
+describe('open source authentication of an access key a configurable account authorized', () => {
+  const chainId = 4217
+  const keyKey = `0x${'cd'.repeat(32)}` as const
+  const accessKey = privateKeyToAccount(keyKey).address
+  const owners = [
+    TempoAccount.fromSecp256k1(`0x${'01'.repeat(32)}`),
+    TempoAccount.fromSecp256k1(`0x${'02'.repeat(32)}`),
+  ]
+  // Unregistered: the version-zero config derives the account and nothing is committed on chain.
+  const account = TempoAccount.fromConfig({ owners, threshold: 2 })
+  const payer = account.address
+  // Registered: the account rotated to one owner, so its version-zero config no longer signs.
+  const rotated = TempoAccount.fromConfig({
+    address: payer,
+    owners: [owners[0]!],
+    salt: account.config!.salt,
+    threshold: 1,
+    version: 1,
+  })
+  const registered = AccountConfig.getCommitment(rotated.config!)
+  const zero = `0x${'00'.repeat(32)}` as Hex
+  // An attacker names the payer with a config of their own owner.
+  const forged = (version: bigint) => {
+    const forger = TempoAccount.fromConfig({
+      address: payer,
+      owners: [TempoAccount.fromSecp256k1(`0x${'03'.repeat(32)}`)],
+      salt: account.config!.salt,
+      threshold: 1,
+      version: 1,
+    })
+    // viem refuses a version-zero config under a chosen address; set it after the fact.
+    forger.config = { ...forger.config!, version }
+    return forger
+  }
+  const other = TempoAccount.fromConfig({
+    owners: [TempoAccount.fromSecp256k1(`0x${'04'.repeat(32)}`)],
+    threshold: 1,
+  })
+  const now = Math.floor(Date.now() / 1_000)
+
+  type Vector = {
+    name: string
+    /** Configurable account that signs the key authorization. */
+    signer: ReturnType<typeof TempoAccount.fromConfig>
+    /** Payer's on-chain config commitment; null when the read fails. */
+    commitment: Hex | null
+    expected: 'accepted' | 'rejected' | 'retryable'
+    authorization?: Partial<KeyAuthorization.KeyAuthorization> | undefined
+    version?: 'v1' | 'v2' | undefined
+  }
+
+  test.each<Vector>([
+    {
+      name: 'valid, unregistered account',
+      signer: account,
+      commitment: zero,
+      expected: 'accepted',
+    },
+    {
+      name: 'valid, registered account',
+      signer: rotated,
+      commitment: registered,
+      expected: 'accepted',
+    },
+    {
+      name: 'valid, keychain v2, any-chain key with a future expiry',
+      signer: rotated,
+      commitment: registered,
+      authorization: { chainId: 0n, expiry: now + 3_600 },
+      version: 'v2',
+      expected: 'accepted',
+    },
+    {
+      name: 'forged payer, registered account',
+      signer: forged(1n),
+      commitment: registered,
+      expected: 'rejected',
+    },
+    {
+      name: 'forged payer, unregistered account',
+      signer: forged(0n),
+      commitment: zero,
+      expected: 'rejected',
+    },
+    {
+      name: 'forged payer, version 1 config, unregistered account',
+      signer: forged(1n),
+      commitment: zero,
+      expected: 'rejected',
+    },
+    {
+      name: 'retired owners after a rotation',
+      signer: account,
+      commitment: registered,
+      expected: 'rejected',
+    },
+    {
+      name: 'authorization from another account',
+      signer: other,
+      commitment: zero,
+      expected: 'rejected',
+    },
+    {
+      name: 'authorization for another key',
+      signer: rotated,
+      commitment: registered,
+      authorization: { address: '0x0000000000000000000000000000000000000001' },
+      expected: 'rejected',
+    },
+    {
+      name: 'wrong chainId',
+      signer: rotated,
+      commitment: registered,
+      authorization: { chainId: 999n },
+      expected: 'rejected',
+    },
+    {
+      name: 'expired key',
+      signer: rotated,
+      commitment: registered,
+      authorization: { expiry: now - 1 },
+      expected: 'rejected',
+    },
+    { name: 'RPC failure', signer: rotated, commitment: null, expected: 'retryable' },
+  ])(
+    '$name',
+    async ({ authorization: overrides, commitment, expected, signer, version = 'v1' }) => {
+      const authorization = KeyAuthorization.from({
+        address: accessKey,
+        chainId: BigInt(chainId),
+        type: 'secp256k1',
+        ...overrides,
+      } as KeyAuthorization.KeyAuthorization)
+      const envelope = TxEnvelopeTempo.from({
+        chainId,
+        calls: [{ to: payer, data: '0x' }],
+        nonce: 0n,
+        keyAuthorization: KeyAuthorization.from({
+          ...authorization,
+          signature: SignatureEnvelope.from(
+            await signer.sign({ hash: KeyAuthorization.getSignPayload(authorization) }),
+          ) as SignatureEnvelope.Configurable,
+        }),
+      })
+      const serialized = TxEnvelopeTempo.serialize(envelope, {
+        signature: SignatureEnvelope.from({
+          type: 'keychain',
+          userAddress: payer,
+          version,
+          inner: SignatureEnvelope.from(
+            Secp256k1.sign({
+              payload: TxEnvelopeTempo.getSignPayload(
+                envelope,
+                version === 'v2' ? { from: payer } : {},
+              ),
+              privateKey: keyKey,
+            }),
+          ),
+        }),
+      })
+      const rpc = vi.fn(async () => {
+        if (commitment === null) throw new Error('rpc unavailable')
+        return encodeAbiParameters([{ type: 'bytes32' }], [commitment])
+      })
+      const client = createClient({ transport: custom({ request: rpc }, { retryCount: 0 }) })
+      const result = assertCredentialSourceIsPayer(
+        `did:pkh:eip155:${chainId}:${payer}`,
+        chainId,
+        payer,
+        serialized,
+        client,
+      )
+      if (expected === 'accepted') await expect(result).resolves.toBeUndefined()
+      else if (expected === 'rejected')
+        await expect(result).rejects.toThrow(
+          'credential source is not authenticated by transaction signature',
+        )
+      else
+        await expect(result).rejects.toMatchObject({ name: 'InternalPaymentError', retryAfter: 1 })
+      // The payer's commitment is read once, from the chain, for every vector.
+      expect(rpc).toHaveBeenCalledOnce()
+    },
+  )
+
+  test('treats a failed commitment read for a configurable account transaction as retryable', async () => {
+    const envelope = TxEnvelopeTempo.from({
+      chainId,
+      calls: [{ to: payer, data: '0x' }],
+      nonce: 0n,
+    })
+    const serialized = TxEnvelopeTempo.serialize(envelope, {
+      signature: SignatureEnvelope.from(
+        await rotated.sign({ hash: TxEnvelopeTempo.getSignPayload(envelope) }),
+      ),
+    })
+    const rpc = vi.fn(async () => {
+      throw new Error('rpc unavailable')
+    })
+    await expect(
+      assertCredentialSourceIsPayer(
+        `did:pkh:eip155:${chainId}:${payer}`,
+        chainId,
+        payer,
+        serialized,
+        createClient({ transport: custom({ request: rpc }, { retryCount: 0 }) }),
+      ),
+    ).rejects.toMatchObject({ name: 'InternalPaymentError', retryAfter: 1 })
+    expect(rpc).toHaveBeenCalledOnce()
+  })
+
+  test('reads no commitment when the keychain account is not the payer', async () => {
+    const rpc = vi.fn(async () => encodeAbiParameters([{ type: 'bytes32' }], [zero]))
+    const authorization = KeyAuthorization.from({
+      address: accessKey,
+      chainId: BigInt(chainId),
+      type: 'secp256k1',
+    })
+    const envelope = TxEnvelopeTempo.from({
+      chainId,
+      calls: [{ to: payer, data: '0x' }],
+      nonce: 0n,
+      keyAuthorization: KeyAuthorization.from({
+        ...authorization,
+        signature: SignatureEnvelope.from(
+          await other.sign({ hash: KeyAuthorization.getSignPayload(authorization) }),
+        ) as SignatureEnvelope.Configurable,
+      }),
+    })
+    const serialized = TxEnvelopeTempo.serialize(envelope, {
+      signature: SignatureEnvelope.from({
+        type: 'keychain',
+        userAddress: other.address,
+        version: 'v1',
+        inner: SignatureEnvelope.from(
+          Secp256k1.sign({ payload: TxEnvelopeTempo.getSignPayload(envelope), privateKey: keyKey }),
+        ),
+      }),
+    })
+    await expect(
+      assertCredentialSourceIsPayer(
+        `did:pkh:eip155:${chainId}:${payer}`,
+        chainId,
+        payer,
+        serialized,
+        createClient({ transport: custom({ request: rpc }, { retryCount: 0 }) }),
+      ),
+    ).rejects.toThrow('credential source is not authenticated by transaction signature')
+    expect(rpc).not.toHaveBeenCalled()
   })
 })
