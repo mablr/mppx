@@ -554,7 +554,7 @@ export function sponsoredSimulationGas(
   const { chainId, gas, maxFeePerGas } = transaction
   if (gas === undefined)
     throw new FeePayerValidationError('fee-sponsored transaction must declare gas', {})
-  const policy = getPolicy(Number(chainId), policyOverrides, transaction.keyAuthorization != null)
+  const policy = getPolicy(Number(chainId), policyOverrides, transaction.keyAuthorization)
   let cap = policy.maxGas
   if (maxFeePerGas !== undefined && maxFeePerGas > 0n) {
     const feeCap = policy.maxTotalFee / maxFeePerGas
@@ -578,7 +578,7 @@ export function sponsoredSimulationGas(
 export function sponsoredPreflightGas(
   transaction: {
     chainId: number | bigint
-    keyAuthorization?: unknown
+    keyAuthorization?: KeyAuthorization | null | undefined
     gas: bigint | undefined
     maxFeePerGas: bigint | undefined
   },
@@ -643,8 +643,81 @@ export function isOutOfGasError(error: unknown): boolean {
  */
 export const sponsoredSimulationGasBuffer = 10_000n
 
-// Installing a scoped access key writes its limits and permissions on first use.
-const defaultKeyAuthorizationMaxGas = 8_000_000n
+type KeyAuthorization = NonNullable<SponsoredTransaction['keyAuthorization']>
+
+/**
+ * Most gas a sponsor allows by default for a transaction that installs an
+ * access key, however large its authorization. It covers the largest Tempo ID
+ * keys and stays under Tempo's 30,000,000 transaction gas cap.
+ */
+const keyAuthorizationMaxGasCeiling = 20_000_000n
+
+/**
+ * Least gas a sponsor allows by default for a transaction that installs an
+ * access key, so a small key keeps the allowance it had before the cap
+ * followed the key's size.
+ */
+const keyAuthorizationMaxGasFloor = 8_000_000n
+
+/**
+ * Returns the intrinsic gas the Tempo node charges to install `keyAuthorization`,
+ * apart from verifying its signature: Tempo's `calculate_key_authorization_gas`
+ * (tempoxyz/tempo `crates/evm/src/handler.rs`) as of T14, which counts storage
+ * slots as T4 does and prices each new slot at 250,000 gas, as T1 and T7 do.
+ * The node rejects duplicate targets, selectors and recipients, so grouping
+ * scopes by target counts what it stores.
+ */
+export function keyAuthorizationGas(keyAuthorization: KeyAuthorization): bigint {
+  const { isAdmin, limits, scopes, witness } = keyAuthorization
+  // The key, then two slots per spending limit: its remaining amount and its
+  // packed maximum, period and period end.
+  let slots = 1n + 2n * BigInt(limits?.length ?? 0)
+  // Rounded bookkeeping around the scope rows (`call_scope_extra_gas`).
+  let scopeGas = 5_000n
+  if (scopes?.length === 0) slots += 1n
+  else if (scopes) {
+    const selectorsByTarget = new Map<string, number>()
+    let constrainedSelectors = 0n
+    let recipients = 0n
+    for (const scope of scopes) {
+      const target = scope.address.toLowerCase()
+      selectorsByTarget.set(
+        target,
+        (selectorsByTarget.get(target) ?? 0) + (scope.selector === undefined ? 0 : 1),
+      )
+      if (scope.recipients?.length) {
+        constrainedSelectors += 1n
+        recipients += BigInt(scope.recipients.length)
+      }
+    }
+    const targets = BigInt(selectorsByTarget.size)
+    let selectors = 0n
+    let selectorSets = 0n
+    for (const count of selectorsByTarget.values()) {
+      selectors += BigInt(count)
+      if (count > 0) selectorSets += 1n
+    }
+    // The scope mode, each target's value and position plus the target set's
+    // length, each selector's value and position plus one selector set length
+    // per target with selectors, and each recipient's value and position plus
+    // one recipient set length per constrained selector.
+    slots +=
+      1n +
+      2n * targets +
+      1n +
+      2n * selectors +
+      selectorSets +
+      constrainedSelectors +
+      2n * recipients
+    scopeGas += 7_000n * targets + 7_000n * selectors + 5_000n * recipients
+  }
+  // A cold SLOAD of the existing key and a 2,000 buffer; a witness costs
+  // another SLOAD and an event, an admin key an event.
+  let gas = 250_000n * slots + scopeGas + 2_100n + 2_000n
+  if (witness != null) gas += 2_100n + 1_500n
+  if (isAdmin) gas += 1_500n
+  return gas
+}
 
 /**
  * maxTotalFee must be high enough to cover `transferWithMemo` and
@@ -667,15 +740,28 @@ const policyByChainId = {
   },
 } as const satisfies Record<defaults.ChainId, Policy>
 
+/**
+ * Returns the sponsor policy for a transaction on `chainId`. A transaction that
+ * installs an access key may by default also use the gas the node charges to
+ * install it ({@link keyAuthorizationGas}), never less than
+ * {@link keyAuthorizationMaxGasFloor} and never more than
+ * {@link keyAuthorizationMaxGasCeiling}.
+ */
 function getPolicy(
   chainId: number,
   overrides: Partial<Policy> = {},
-  hasKeyAuthorization: boolean,
+  keyAuthorization: KeyAuthorization | null | undefined,
 ): Policy {
   const base = policyByChainId[chainId as defaults.ChainId] ?? defaultPolicy
+  let maxGas = base.maxGas
+  if (keyAuthorization) {
+    maxGas += keyAuthorizationGas(keyAuthorization)
+    if (maxGas < keyAuthorizationMaxGasFloor) maxGas = keyAuthorizationMaxGasFloor
+    if (maxGas > keyAuthorizationMaxGasCeiling) maxGas = keyAuthorizationMaxGasCeiling
+  }
 
   return {
-    maxGas: overrides.maxGas ?? (hasKeyAuthorization ? defaultKeyAuthorizationMaxGas : base.maxGas),
+    maxGas: overrides.maxGas ?? maxGas,
     maxFeePerGas: overrides.maxFeePerGas ?? base.maxFeePerGas,
     maxPriorityFeePerGas: overrides.maxPriorityFeePerGas ?? base.maxPriorityFeePerGas,
     maxTotalFee: overrides.maxTotalFee ?? base.maxTotalFee,
@@ -937,7 +1023,7 @@ export function assertTransactionPolicy(parameters: {
     policy: policyOverrides,
     transaction,
   } = parameters
-  const policy = getPolicy(chainId, policyOverrides, transaction.keyAuthorization != null)
+  const policy = getPolicy(chainId, policyOverrides, transaction.keyAuthorization)
   const {
     chainId: transactionChainId,
     gas,

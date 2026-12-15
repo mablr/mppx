@@ -18,6 +18,7 @@ import {
   FeePayerValidationError,
   fillHostedFeePayerTransaction,
   isOutOfGasError,
+  keyAuthorizationGas,
   preflightSponsorship,
   prepareSponsoredTransaction,
   signFeePayerSimulation,
@@ -2019,35 +2020,97 @@ describe('prepareSponsoredTransaction', () => {
     ).toThrow('maxPriorityFeePerGas exceeds sponsor policy')
   })
 
-  test('allows more gas for inline key authorization unless the sponsor sets a cap', () => {
-    const keyAuthorization = {
+  test('caps gas for inline key authorization at the gas its storage costs, at least 8 million, unless the sponsor sets a cap', () => {
+    const pathUsd = '0x20c0000000000000000000000000000000000000'
+    const ousd = '0x20c0000000000000000000006a37da5c996874be'
+    const dex = '0xdec0000000000000000000000000000000000000'
+    const escrow = '0x4d50500000000000000000000000000000000000'
+    const signature = { r: 1n, s: 2n, yParity: 0 }
+    // The Tempo ID key installed on mainnet by 0x1fd9d239…4a4163: 38 new slots at
+    // 250,000 gas, 94,000 gas of scope bookkeeping for 4 targets, 8 selectors and
+    // 1 recipient, and 4,100 for the key's SLOAD and buffer. It used 9,647,873 gas,
+    // 49,773 more for the transaction's base cost, signature and transfer.
+    const tempoIdKey = {
       address: bogus,
-      chainId: 42431,
-      nonce: 1n,
-      r: 1n,
-      s: 2n,
-      yParity: 0,
+      chainId: 4217n,
+      limits: [
+        { token: pathUsd, limit: 10_000_000n },
+        { token: ousd, limit: 10_000_000n },
+      ],
+      scopes: [
+        { address: pathUsd, selector: '0xa9059cbb' },
+        { address: pathUsd, selector: '0x95777d59' },
+        { address: pathUsd, selector: '0x095ea7b3', recipients: [dex] },
+        { address: ousd, selector: '0xa9059cbb' },
+        { address: ousd, selector: '0x95777d59' },
+        { address: escrow, selector: '0xedc53b00' },
+        { address: escrow, selector: '0xdc48471e' },
+        { address: dex, selector: '0xf0122b75' },
+      ],
+      signature,
+    } as any
+    const unrestrictedKey = { address: bogus, chainId: 4217n, signature } as any
+    // 80 selectors would take 166 slots, 41.6M gas, more than any sponsor allows.
+    const oversizedKey = {
+      ...unrestrictedKey,
+      scopes: Array.from({ length: 80 }, (_, index) => ({
+        address: pathUsd,
+        selector: toHex(index, { size: 4 }),
+      })),
     }
-
-    const transaction = { ...baseTransaction, keyAuthorization, gas: 4_922_387n } as any
-    const prepare = (gas: bigint, maxGas?: bigint) =>
+    const prepare = (keyAuthorization: unknown, gas: bigint, maxGas?: bigint) =>
       prepareSponsoredTransaction({
         account: sponsor,
         chainId: 42431,
         details,
         allowedFeeTokens: [bogus],
         policy: maxGas === undefined ? {} : { maxGas },
-        transaction: { ...transaction, gas },
+        transaction: { ...baseTransaction, keyAuthorization, gas } as any,
       })
 
-    expect(prepare(transaction.gas)).toMatchObject({ keyAuthorization })
-    expect(sponsoredSimulationGas(transaction)).toBe(4_932_387n)
-    expect(sponsoredPreflightGas({ ...transaction, gas: 8_000_000n })).toBe(8_000_000n)
-    expect(() => prepare(8_000_001n)).toThrow('gas exceeds sponsor policy')
-    expect(() => prepare(transaction.gas, 2_000_000n)).toThrow('gas exceeds sponsor policy')
-    expect(() => sponsoredSimulationGas({ ...transaction, keyAuthorization: undefined })).toThrow(
-      'gas exceeds sponsor policy',
+    expect(keyAuthorizationGas(tempoIdKey)).toBe(9_598_100n)
+    // The gas mpp-rs signs for that installation: the node's 9,735,096 estimate,
+    // a 5,000 buffer and the fee payer's 2,600 account access.
+    expect(prepare(tempoIdKey, 9_742_696n)).toMatchObject({ keyAuthorization: tempoIdKey })
+    expect(prepare(tempoIdKey, 11_598_100n)).toMatchObject({ gas: 11_598_100n })
+    expect(() => prepare(tempoIdKey, 11_598_101n)).toThrow('gas exceeds sponsor policy')
+    expect(
+      sponsoredSimulationGas({
+        ...baseTransaction,
+        keyAuthorization: tempoIdKey,
+        gas: 11_595_000n,
+      }),
+    ).toBe(11_598_100n)
+    // A small key keeps the 8 million it had before the cap followed its size,
+    // so a client that signs a fixed 4.9 million for one is still sponsored.
+    expect(prepare(unrestrictedKey, 4_922_387n)).toMatchObject({ gas: 4_922_387n })
+    expect(prepare(unrestrictedKey, 8_000_000n)).toMatchObject({ gas: 8_000_000n })
+    expect(() => prepare(unrestrictedKey, 8_000_001n)).toThrow('gas exceeds sponsor policy')
+    expect(prepare({ ...unrestrictedKey, scopes: [] }, 8_000_000n)).toMatchObject({
+      gas: 8_000_000n,
+    })
+    expect(keyAuthorizationGas({ ...unrestrictedKey, witness: `0x${'11'.repeat(32)}` })).toBe(
+      262_700n,
     )
+    // A target with no selectors stores no selector set, and each recipient of a
+    // constrained selector takes two slots: 15 slots and 36,000 gas of bookkeeping.
+    expect(
+      keyAuthorizationGas({
+        ...unrestrictedKey,
+        scopes: [
+          { address: ousd },
+          { address: pathUsd, selector: '0xa9059cbb', recipients: [dex, escrow] },
+        ],
+      }),
+    ).toBe(3_790_100n)
+    expect(prepare(oversizedKey, 20_000_000n)).toMatchObject({ gas: 20_000_000n })
+    expect(() => prepare(oversizedKey, 20_000_001n)).toThrow('gas exceeds sponsor policy')
+    // The sponsor's own maxGas replaces the derived cap either way.
+    expect(() => prepare(tempoIdKey, 9_742_696n, 2_000_000n)).toThrow('gas exceeds sponsor policy')
+    expect(prepare(oversizedKey, 25_000_000n, 25_000_000n)).toMatchObject({ gas: 25_000_000n })
+    expect(() =>
+      sponsoredSimulationGas({ ...baseTransaction, keyAuthorization: undefined, gas: 9_742_696n }),
+    ).toThrow('gas exceeds sponsor policy')
   })
 
   test('error: rejects unknown top-level fields from the sponsored transaction', () => {
